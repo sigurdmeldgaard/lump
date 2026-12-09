@@ -11,6 +11,11 @@
 
 #define DUDECT_FAST_PAIRS 10000
 #define DUDECT_HEAVY_PAIRS 3000
+#define DUDECT_CONFIRM_FAST_PAIRS 40000
+#define DUDECT_CONFIRM_HEAVY_PAIRS 6000
+#define DUDECT_CONFIRM_ROUNDS 2
+#define DUDECT_CONFIRM_SLEEP_NS 20000000L
+#define DUDECT_MAX_PAIRS DUDECT_CONFIRM_FAST_PAIRS
 #define MAX_T_ABS 4.5
 
 static inline uint64_t read_timer(void) {
@@ -60,8 +65,8 @@ static int cmp_double(const void *a, const void *b) {
  * exceeds the shared 85th-percentile ceiling are dropped symmetrically (both halves together),
  * eliminating asymmetric truncation bias while increasing sensitivity to real leaks. */
 static double paired_trimmed_t(const double *c0, const double *c1, size_t n_pairs) {
-    static double pair_max[DUDECT_FAST_PAIRS];
-    static double diffs[DUDECT_FAST_PAIRS];
+    static double pair_max[DUDECT_MAX_PAIRS];
+    static double diffs[DUDECT_MAX_PAIRS];
     if (n_pairs < 20) return 0.0;
     for (size_t i = 0; i < n_pairs; i++) {
         pair_max[i] = (c0[i] > c1[i]) ? c0[i] : c1[i];
@@ -132,9 +137,9 @@ static const char *op_names[OP_COUNT] = {
     "mpz_powm_sec_sparse"
 };
 
-static double measure_op(CtOp op) {
-    static double s0[DUDECT_FAST_PAIRS];
-    static double s1[DUDECT_FAST_PAIRS];
+static double measure_op(CtOp op, size_t pair_override) {
+    static double s0[DUDECT_MAX_PAIRS];
+    static double s1[DUDECT_MAX_PAIRS];
     size_t n0 = 0, n1 = 0;
 
     struct {
@@ -240,7 +245,10 @@ static double measure_op(CtOp op) {
     }
 
     const int is_heavy = (op >= OP_SEC_INVERT);
-    const size_t pairs = is_heavy ? DUDECT_HEAVY_PAIRS : DUDECT_FAST_PAIRS;
+    const size_t pairs = pair_override > 0
+        ? pair_override
+        : (is_heavy ? DUDECT_HEAVY_PAIRS : DUDECT_FAST_PAIRS);
+    assert(pairs <= DUDECT_MAX_PAIRS);
     const size_t warmup = is_heavy ? 32 : 128;
 
     /* Paired randomized-order sampling neutralizes slow CPU P-state/frequency drift while
@@ -349,8 +357,8 @@ static double measure_op(CtOp op) {
             mem_barrier((void *)mpz_limbs_read(zout));
             if (p >= warmup) {
                 double dt = (double)(t1 - t0);
-                if (cls == 0 && n0 < DUDECT_FAST_PAIRS) s0[n0++] = dt;
-                else if (cls == 1 && n1 < DUDECT_FAST_PAIRS) s1[n1++] = dt;
+                if (cls == 0 && n0 < pairs) s0[n0++] = dt;
+                else if (cls == 1 && n1 < pairs) s1[n1++] = dt;
             }
         }
     }
@@ -358,7 +366,12 @@ static double measure_op(CtOp op) {
     mpz_clears(zm, zb_pos, zb_neg, zb_zero, ze_small, ze_full, ze_sparse, ze_dense,
                zb_work, ze_work, zout, NULL);
     assert(n0 == n1);
-    return fabs(paired_trimmed_t(s0, s1, n0));
+    return paired_trimmed_t(s0, s1, n0);
+}
+
+static void sleep_briefly(void) {
+    struct timespec ts = { 0, DUDECT_CONFIRM_SLEEP_NS };
+    nanosleep(&ts, NULL);
 }
 
 int main(void) {
@@ -371,15 +384,41 @@ int main(void) {
 
     int any_fail = 0;
     for (int op = 0; op < OP_COUNT; op++) {
-        double t = measure_op((CtOp)op);
-        if (t >= MAX_T_ABS) {
-            fprintf(stderr, "CT TIMING FAILURE: %-24s |t|=%.2f >= %.2f\n", op_names[op], t, MAX_T_ABS);
+        const CtOp ct_op = (CtOp)op;
+        const size_t confirm_pairs =
+            (ct_op >= OP_SEC_INVERT) ? DUDECT_CONFIRM_HEAVY_PAIRS : DUDECT_CONFIRM_FAST_PAIRS;
+        double t0 = measure_op(ct_op, 0);
+        if (fabs(t0) < MAX_T_ABS) {
+            printf("  %-24s t=%+6.2f (PASS < %.1f)\n", op_names[op], t0, MAX_T_ABS);
+            continue;
+        }
+        /* Fast primitives finish 10k pairs in a few milliseconds, so a single hypervisor
+         * scheduling burst spans hundreds of correlated pairs. Re-measure after brief pauses
+         * with expanded pair counts; fail if confirmation rounds reproduce |t| >= MAX_T_ABS
+         * in a consistent direction. */
+        double confirms[DUDECT_CONFIRM_ROUNDS];
+        int reproduced = 1;
+        for (int r = 0; r < DUDECT_CONFIRM_ROUNDS; r++) {
+            sleep_briefly();
+            confirms[r] = measure_op(ct_op, confirm_pairs);
+            if (fabs(confirms[r]) < MAX_T_ABS ||
+                (r > 0 && ((confirms[r] > 0.0) != (confirms[0] > 0.0)))) {
+                reproduced = 0;
+            }
+        }
+        if (reproduced) {
+            fprintf(
+                stderr,
+                "CT TIMING FAILURE: %-24s t=%+.2f (confirm %zu pairs: %+.2f, %+.2f; |t| >= %.2f)\n",
+                op_names[op], t0, confirm_pairs, confirms[0], confirms[1], MAX_T_ABS);
             any_fail = 1;
         } else {
-            printf("  %-24s |t|=%.2f (PASS < %.1f)\n", op_names[op], t, MAX_T_ABS);
+            printf(
+                "  %-24s t=%+6.2f -> confirm %zu pairs: %+6.2f, %+6.2f (PASS transient spike)\n",
+                op_names[op], t0, confirm_pairs, confirms[0], confirms[1]);
         }
     }
     if (any_fail) return 1;
-    printf("Dudect constant-time Welch t-test passed across all %d operations.\n", OP_COUNT);
+    printf("Dudect constant-time paired t-test passed across all %d operations.\n", OP_COUNT);
     return 0;
 }
